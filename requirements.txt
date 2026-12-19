@@ -1,0 +1,31 @@
+# Core dependencies are intentionally minimal and introduced phase by phase.
+# The core architecture, tests, and benchmarks run on Python 3.11+ stdlib
+# (including native Win32 GDI screen capture fallback on Windows).
+
+# Phase 1 — Real-Time Screen Capture & Monitoring (recommended)
+# mss>=9.0.1
+# numpy>=1.26.0
+# opencv-python>=4.9.0
+# psutil>=5.9.8
+
+# Phase 2 — Environment Understanding (optional, install when enabling)
+# pywinauto>=0.6.8
+# playwright>=1.45.0
+# paddleocr>=2.7.3
+
+# Phase 3 — Voice Input & Streaming ASR (optional, install when enabling)
+# sounddevice>=0.4.7
+# webrtcvad>=2.0.10
+# torch>=2.2.0  # only if using Silero VAD
+
+# Phase 4 — Multimodal Reasoning (optional, install chosen provider)
+# google-genai>=0.1.0
+# openai>=1.35.0
+
+# Phase 5 — Schema Validation & Execution (optional)
+# pydantic>=2.7.0
+# pyautogui>=0.9.54
+
+# Development & Testing
+# pytest>=8.2.0
+# pytest-asyncio>=0.23.7

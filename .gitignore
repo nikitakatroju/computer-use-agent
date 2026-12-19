@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+credentials.json
+secrets.json
+
+# Local runtime artifacts
+*.db
+*.db-journal
+*.db-wal
+*.log
+logs/
+temp/
+*.tmp
+data/
+datasets/
+recordings/
+snapshots/
+benchmark_results/*.json
+!benchmark_results/.gitkeep
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
