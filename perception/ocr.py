@@ -27,11 +27,25 @@ class OCRExtractor:
     def available(self) -> bool:
         return self._available
 
-    def extract(self, image: Any) -> list[UIElement]:
+    def extract(self, image: Any, width: int = 0, height: int = 0) -> list[UIElement]:
         if not self._available or image is None:
             return []
         now = time.perf_counter()
-        results = self._engine.ocr(image, cls=True) or []
+        ocr_input = image
+        if isinstance(image, (bytes, bytearray, memoryview)) and width > 0 and height > 0:
+            try:
+                import numpy as np  # type: ignore[import-not-found]
+
+                bpp = len(image) // (width * height)
+                if bpp >= 3:
+                    arr = np.frombuffer(image, dtype=np.uint8, count=width * height * bpp).reshape(height, width, bpp)
+                    ocr_input = arr[:, :, :3].copy()
+            except Exception:
+                return []
+        try:
+            results = self._engine.ocr(ocr_input, cls=True) or []
+        except Exception:
+            return []
         elements: list[UIElement] = []
         idx = 0
         for line in results:

@@ -47,12 +47,23 @@ def summarize_samples(values: list[float]) -> dict[str, float]:
     }
 
 
-def sample_process_resources() -> dict[str, float]:
-    """Measure CPU % and RSS memory in MB using psutil if installed, else fallback."""
-    try:
+_PSUTIL_PROC: Any = None
+
+
+def _get_psutil_process() -> Any:
+    global _PSUTIL_PROC
+    if _PSUTIL_PROC is None:
         import psutil  # type: ignore[import-not-found]
 
-        proc = psutil.Process()
+        _PSUTIL_PROC = psutil.Process()
+        _PSUTIL_PROC.cpu_percent(interval=None)  # Prime baseline delta
+    return _PSUTIL_PROC
+
+
+def sample_process_resources() -> dict[str, float]:
+    """Measure CPU % and RSS memory in MB using a persistent psutil.Process handle."""
+    try:
+        proc = _get_psutil_process()
         mem_mb = proc.memory_info().rss / (1024 * 1024)
         cpu_pct = proc.cpu_percent(interval=None)
         return {"cpu_percent": round(cpu_pct, 2), "rss_mb": round(mem_mb, 2)}
@@ -86,6 +97,10 @@ class MetricsCollector:
     def observe(self, name: str, value: float) -> None:
         with self._lock:
             self._timings[name].append(value)
+
+    def raw_timings(self, name: str) -> list[float]:
+        with self._lock:
+            return list(self._timings.get(name, []))
 
     def snapshot(self) -> dict[str, Any]:
         with self._lock:

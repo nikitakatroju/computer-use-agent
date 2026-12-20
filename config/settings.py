@@ -1,9 +1,32 @@
-"""Configuration settings loaded from environment variables with safe defaults."""
+"""Configuration settings loaded from environment variables (and optional .env file)."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def load_dotenv_file(path: str | Path = ".env") -> bool:
+    """Load key=value pairs from a .env file into os.environ without overwriting existing vars."""
+    env_path = Path(path)
+    if not env_path.is_file():
+        return False
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        # Strip inline comments outside quotes.
+        if value and value[0] not in {'"', "'"} and " #" in value:
+            value = value.split(" #", 1)[0].strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+    return True
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -30,6 +53,7 @@ def _env_float(name: str, default: float) -> float:
 @dataclass(frozen=True)
 class CaptureSettings:
     target_fps: float = field(default_factory=lambda: _env_float("CAPTURE_TARGET_FPS", 30.0))
+    perception_fps: float = field(default_factory=lambda: _env_float("PERCEPTION_TARGET_FPS", 2.0))
     backend: str = field(default_factory=lambda: os.getenv("CAPTURE_BACKEND", "auto"))
     monitor_index: int = field(default_factory=lambda: _env_int("CAPTURE_MONITOR_INDEX", 1))
     max_width: int = field(default_factory=lambda: _env_int("CAPTURE_MAX_WIDTH", 640))
@@ -44,7 +68,8 @@ class SchedulerSettings:
     event_queue_capacity: int = field(default_factory=lambda: _env_int("EVENT_QUEUE_CAPACITY", 64))
     snapshot_ring_capacity: int = field(default_factory=lambda: _env_int("SNAPSHOT_RING_CAPACITY", 8))
     default_event_ttl_s: float = field(default_factory=lambda: _env_float("EVENT_DEFAULT_TTL_S", 10.0))
-    aging_boost_per_second: float = field(default_factory=lambda: _env_float("EVENT_AGING_FACTOR", 0.15))
+    aging_boost_per_second: float = field(default_factory=lambda: _env_float("EVENT_AGING_FACTOR", 10.0))
+    deadline_urgency_window_s: float = field(default_factory=lambda: _env_float("EVENT_DEADLINE_WINDOW_S", 2.0))
     coalesce_window_s: float = field(default_factory=lambda: _env_float("EVENT_COALESCE_WINDOW_S", 0.25))
 
 
@@ -81,6 +106,12 @@ class ExecutionSettings:
 
 
 @dataclass(frozen=True)
+class UISettings:
+    host: str = field(default_factory=lambda: os.getenv("UI_HOST", "127.0.0.1"))
+    port: int = field(default_factory=lambda: _env_int("UI_PORT", 8765))
+
+
+@dataclass(frozen=True)
 class Settings:
     env: str = field(default_factory=lambda: os.getenv("AGENT_ENV", "development"))
     log_level: str = field(default_factory=lambda: os.getenv("AGENT_LOG_LEVEL", "INFO"))
@@ -91,8 +122,11 @@ class Settings:
     voice: VoiceSettings = field(default_factory=VoiceSettings)
     reasoning: ReasoningSettings = field(default_factory=ReasoningSettings)
     execution: ExecutionSettings = field(default_factory=ExecutionSettings)
+    ui: UISettings = field(default_factory=UISettings)
 
 
-def load_settings() -> Settings:
-    """Create a Settings snapshot from current environment variables."""
+def load_settings(dotenv_path: str | Path | None = ".env") -> Settings:
+    """Create a Settings snapshot from optional .env file and current environment variables."""
+    if dotenv_path is not None:
+        load_dotenv_file(dotenv_path)
     return Settings()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -57,6 +58,7 @@ class AdaptiveEventScheduler:
         self.event_queue = event_queue or BoundedEventQueue(policy=EventPolicy())
         self.snapshot_ring = snapshot_ring or SnapshotRingBuffer(capacity=8)
         self.max_events_per_package = max_events_per_package
+        self._ingest_lock = threading.Lock()
         self._last_comparison: FrameComparison | None = None
         self.ingested_frames = 0
         self.packages_emitted = 0
@@ -66,25 +68,26 @@ class AdaptiveEventScheduler:
         frame: ScreenFrame,
         semantic_changed: bool = False,
     ) -> tuple[bool, list[DetectedEvent]]:
-        """Ingest one captured frame. Returns (overwrote_previous, detected_events)."""
-        self.ingested_frames += 1
-        overwrote = self.frame_buffer.push(frame)
+        """Thread-safely ingest one captured frame. Returns (overwrote_previous, detected_events)."""
+        with self._ingest_lock:
+            self.ingested_frames += 1
+            overwrote = self.frame_buffer.push(frame)
 
-        comparison = self.selector.evaluate(frame, semantic_changed=semantic_changed)
-        self._last_comparison = comparison
-        events = self.detector.detect(frame, comparison)
+            comparison = self.selector.evaluate(frame, semantic_changed=semantic_changed)
+            self._last_comparison = comparison
+            events = self.detector.detect(frame, comparison)
 
-        for event in events:
-            # Skip ultra-noisy cursor-movement events from crowding out real events
-            if event.priority >= EventPriority.LOW:
-                self.event_queue.push(event, now=frame.timestamp)
-            if event.priority >= EventPriority.HIGH:
+            for event in events:
+                # Skip ultra-noisy cursor-movement events from crowding out real events
+                if event.priority >= EventPriority.LOW:
+                    self.event_queue.push(event, now=frame.timestamp)
+                if event.priority >= EventPriority.HIGH:
+                    self.snapshot_ring.add(frame)
+
+            if comparison.selected and not events:
                 self.snapshot_ring.add(frame)
 
-        if comparison.selected and not events:
-            self.snapshot_ring.add(frame)
-
-        return overwrote, events
+            return overwrote, events
 
     def next_package(
         self,

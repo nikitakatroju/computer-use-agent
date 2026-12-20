@@ -51,12 +51,25 @@ def make_grayscale_thumbnail_from_rgb(
     dst_w: int = DEFAULT_THUMB_W,
     dst_h: int = DEFAULT_THUMB_H,
 ) -> bytes:
-    """Nearest-neighbor downsample RGB/BGRX buffer into compact grayscale thumbnail."""
+    """Downsample RGB/BGRX buffer into compact grayscale thumbnail (NumPy fast-path when available)."""
     if not rgb_bytes or src_w <= 0 or src_h <= 0:
         return bytes(dst_w * dst_h)
     bpp = len(rgb_bytes) // (src_w * src_h)
     if bpp < 3:
         return bytes(dst_w * dst_h)
+
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+
+        arr = np.frombuffer(rgb_bytes, dtype=np.uint8, count=src_w * src_h * bpp).reshape(src_h, src_w, bpp)
+        ys = np.linspace(0, src_h - 1, dst_h, dtype=np.int32)
+        xs = np.linspace(0, src_w - 1, dst_w, dtype=np.int32)
+        sub = arr[np.ix_(ys, xs, [0, 1, 2])].astype(np.uint16)
+        gray = ((sub[:, :, 0] + (sub[:, :, 1] << 1) + sub[:, :, 2]) >> 2).astype(np.uint8)
+        return gray.tobytes()
+    except Exception:
+        pass
+
     out = bytearray(dst_w * dst_h)
     x_step = src_w / dst_w
     y_step = src_h / dst_h
@@ -68,7 +81,6 @@ def make_grayscale_thumbnail_from_rgb(
         for tx in range(dst_w):
             sx = int(tx * x_step)
             idx = row_offset + sx * bpp
-            # Works well for both RGB and BGR/BGRA luminance approximation.
             c0 = rgb_bytes[idx]
             c1 = rgb_bytes[idx + 1]
             c2 = rgb_bytes[idx + 2]
@@ -90,26 +102,53 @@ class ScreenCaptureBackend(ABC):
 
 
 class MssCaptureBackend(ScreenCaptureBackend):
-    """Fast cross-platform capture using the optional ``mss`` package."""
+    """Fast cross-platform capture using the optional ``mss`` package.
+
+    Uses thread-local ``mss.mss()`` instances so Windows GDI device contexts are
+    always created and released on the same capture thread.
+    """
 
     name = "mss"
 
     def __init__(self, monitor_index: int = 1) -> None:
         import mss  # type: ignore[import-not-found]
 
-        self._sct = mss.mss()
-        monitors = self._sct.monitors
-        self._monitor = monitors[min(monitor_index, len(monitors) - 1)]
+        self._mss_module = mss
+        self._monitor_index = monitor_index
+        self._tls = threading.local()
+        # Probe once at startup to fail fast if mss cannot query monitors.
+        with mss.mss() as probe:
+            _ = probe.monitors
 
-    def grab(self) -> tuple[bytes, int, int, str, dict[str, Any]]:
-        shot = self._sct.grab(self._monitor)
-        return bytes(shot.rgb), shot.width, shot.height, get_active_window_title(), {}
+    def _get_sct(self):
+        sct = getattr(self._tls, "sct", None)
+        if sct is None:
+            sct = self._mss_module.mss()
+            monitors = sct.monitors
+            self._tls.sct = sct
+            self._tls.monitor = monitors[min(self._monitor_index, len(monitors) - 1)]
+        return sct, self._tls.monitor
+
+    def grab(self) -> tuple[bytearray | bytes, int, int, str, dict[str, Any]]:
+        try:
+            sct, monitor = self._get_sct()
+            shot = sct.grab(monitor)
+        except Exception:
+            # Reset thread-local GDI handle on transient Windows BitBlt error.
+            self.close()
+            sct, monitor = self._get_sct()
+            shot = sct.grab(monitor)
+        return shot.raw, shot.width, shot.height, get_active_window_title(), {"format": "BGRA"}
 
     def close(self) -> None:
-        try:
-            self._sct.close()
-        except Exception:
-            pass
+        sct = getattr(self._tls, "sct", None)
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+            self._tls.sct = None
+            self._tls.monitor = None
 
 
 class Win32CaptureBackend(ScreenCaptureBackend):
@@ -268,6 +307,7 @@ class ScreenCapture:
         self.max_consecutive_failures = max_consecutive_failures
 
         self._frame_id = 0
+        self._lock = threading.Lock()
         self._running = False
         self._thread: threading.Thread | None = None
         self._consecutive_failures = 0
@@ -279,21 +319,25 @@ class ScreenCapture:
         """Capture a single frame synchronously with timestamp and thumbnail."""
         try:
             image, width, height, window, meta = self.backend.grab()
-            self._consecutive_failures = 0
+            with self._lock:
+                self._consecutive_failures = 0
         except Exception:
-            self._consecutive_failures += 1
-            self.total_failures += 1
+            with self._lock:
+                self._consecutive_failures += 1
+                self.total_failures += 1
             raise
 
         now = time.perf_counter()
         wall = time.time()
-        self._frame_id += 1
-        self.total_captured += 1
+        with self._lock:
+            self._frame_id += 1
+            fid = self._frame_id
+            self.total_captured += 1
 
         thumb: bytes | None = None
-        if isinstance(image, (bytes, bytearray)):
+        if isinstance(image, (bytes, bytearray, memoryview)):
             thumb = make_grayscale_thumbnail_from_rgb(
-                bytes(image),
+                image,  # type: ignore[arg-type]
                 width,
                 height,
                 self.thumb_width,
@@ -301,7 +345,7 @@ class ScreenCapture:
             )
 
         return ScreenFrame(
-            frame_id=self._frame_id,
+            frame_id=fid,
             timestamp=now,
             wall_time=wall,
             width=width,
@@ -328,30 +372,34 @@ class ScreenCapture:
 
         def _loop() -> None:
             next_deadline = time.perf_counter()
-            while self._running:
-                try:
-                    frame = self.capture_once()
-                    if buffer is not None:
-                        buffer.push(frame)
-                    if on_frame is not None:
-                        on_frame(frame)
-                except Exception as exc:
-                    logger.warning(
-                        "Capture failure #%d (%s)", self._consecutive_failures, exc
-                    )
-                    if self._consecutive_failures >= self.max_consecutive_failures:
-                        logger.error("Max consecutive capture failures reached; stopping loop")
-                        self._running = False
-                        break
-                    time.sleep(min(0.25, self.frame_interval * 2))
+            try:
+                while self._running:
+                    try:
+                        frame = self.capture_once()
+                        if buffer is not None:
+                            buffer.push(frame)
+                        if on_frame is not None:
+                            on_frame(frame)
+                    except Exception as exc:
+                        logger.warning(
+                            "Capture failure #%d (%s)", self._consecutive_failures, exc
+                        )
+                        if self._consecutive_failures >= self.max_consecutive_failures:
+                            logger.error("Max consecutive capture failures reached; stopping loop")
+                            self._running = False
+                            break
+                        time.sleep(min(0.25, self.frame_interval * 2))
 
-                next_deadline += self.frame_interval
-                sleep_for = next_deadline - time.perf_counter()
-                if sleep_for > 0:
-                    time.sleep(sleep_for)
-                else:
-                    # Catch up without burst-sleeping.
-                    next_deadline = time.perf_counter()
+                    next_deadline += self.frame_interval
+                    sleep_for = next_deadline - time.perf_counter()
+                    if sleep_for > 0:
+                        time.sleep(sleep_for)
+                    else:
+                        # Catch up without burst-sleeping.
+                        next_deadline = time.perf_counter()
+            finally:
+                # Release thread-local GDI handles on the capture thread itself.
+                self.backend.close()
 
         self._thread = threading.Thread(target=_loop, name="screen-capture", daemon=True)
         self._thread.start()

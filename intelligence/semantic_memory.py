@@ -1,10 +1,8 @@
-"""Freshness-aware semantic environment memory with invalidation and versioning.
+"""Freshness-aware semantic environment memory with relationships, invalidation, and persistence.
 
 Tracks distinct lifetimes:
-- Application capabilities (long)
-- Current page/window state (short)
-- UI elements & coordinates (very short; invalidated on window/UI changes)
-- Interaction history (persisted via MemoryRepository/SQLite)
+- Persistent memory (SQLite): long-lived application capabilities, state snapshots, interaction log.
+- Temporary memory (in-memory): active window/page state, UI element hierarchy, short-lived coordinates.
 """
 
 from __future__ import annotations
@@ -20,7 +18,7 @@ from storage.memory_repository import MemoryRepository
 
 
 class SemanticEnvironmentMemory:
-    """In-memory fast state store backed by optional SQLite persistence."""
+    """In-memory fast state store backed by persistent SQLite storage."""
 
     def __init__(
         self,
@@ -36,28 +34,52 @@ class SemanticEnvironmentMemory:
         self._state = EnvironmentState()
         self._app_capabilities: dict[str, list[str]] = {}
         self._transitions: collections.deque[str] = collections.deque(maxlen=max_transitions)
+        self._children_index: dict[str, list[str]] = {}
+        self._coord_invalidated_at: float = 0.0
+        self._coords_invalidated: bool = False
         self._invalidated_element_count = 0
 
     def update(self, perception: PerceptionResult) -> EnvironmentState:
-        """Merge a new perception result, bumping state_version on meaningful changes."""
+        """Merge a new perception result, updating hierarchy and bumping state_version on change."""
         with self._lock:
             window_changed = perception.active_window != self._state.active_window
             url_changed = perception.url != self._state.url
             app_changed = perception.application != self._state.application
 
             new_elements = {el.element_id: el for el in perception.elements}
-            prev_ids = set(self._state.elements.keys())
-            curr_ids = set(new_elements.keys())
-            elements_changed = prev_ids != curr_ids
+            prev_sig = {
+                eid: (el.name, el.role, el.bounds, el.enabled, el.visible)
+                for eid, el in self._state.elements.items()
+            }
+            curr_sig = {
+                eid: (el.name, el.role, el.bounds, el.enabled, el.visible)
+                for eid, el in new_elements.items()
+            }
+            elements_changed = prev_sig != curr_sig
 
             if window_changed or url_changed or app_changed:
                 self._invalidated_element_count += len(self._state.elements)
+                self._coord_invalidated_at = perception.timestamp
                 self._transitions.append(
                     f"{self._state.active_window!r} -> {perception.active_window!r}"
                 )
+            self._coords_invalidated = False
 
-            meaningful = window_changed or url_changed or app_changed or elements_changed or self._state.state_version == 0
+            meaningful = (
+                window_changed
+                or url_changed
+                or app_changed
+                or elements_changed
+                or self._state.state_version == 0
+            )
             next_version = self._state.state_version + (1 if meaningful else 0)
+
+            # Build parent-child relationship index.
+            children_index: dict[str, list[str]] = {}
+            for el in perception.elements:
+                if el.parent_id:
+                    children_index.setdefault(el.parent_id, []).append(el.element_id)
+            self._children_index = children_index
 
             focused_id = next((e.element_id for e in perception.elements if e.focused), None)
             self._state = EnvironmentState(
@@ -92,8 +114,26 @@ class SemanticEnvironmentMemory:
         with self._lock:
             return self._state
 
+    def get_element(self, element_id: str) -> UIElement | None:
+        with self._lock:
+            return self._state.elements.get(element_id)
+
+    def get_children(self, parent_id: str) -> list[UIElement]:
+        """Return direct child UI elements for a parent container."""
+        with self._lock:
+            child_ids = self._children_index.get(parent_id, [])
+            return [self._state.elements[cid] for cid in child_ids if cid in self._state.elements]
+
+    def get_parent(self, element_id: str) -> UIElement | None:
+        """Return the parent container UI element if recorded."""
+        with self._lock:
+            el = self._state.elements.get(element_id)
+            if el is None or not el.parent_id:
+                return None
+            return self._state.elements.get(el.parent_id)
+
     def get_valid_elements(self, now: float | None = None) -> list[UIElement]:
-        """Return only elements that are still within their freshness TTL."""
+        """Return only visible elements still within their semantic freshness TTL."""
         ref = time.perf_counter() if now is None else now
         with self._lock:
             return [
@@ -112,20 +152,71 @@ class SemanticEnvironmentMemory:
         matches: list[UIElement] = []
         for el in candidates:
             role_ok = role is None or el.role.lower() == role.lower()
-            name_ok = name is None or name.lower() in el.name.lower() or name.lower() in el.text.lower()
+            name_ok = (
+                name is None
+                or name.lower() in el.name.lower()
+                or name.lower() in el.text.lower()
+            )
             if role_ok and name_ok:
                 matches.append(el)
-        return sorted(matches, key=lambda e: -e.confidence)
+        return sorted(matches, key=lambda e: (-e.confidence, e.bounds[1], e.bounds[0]))
+
+    def find_ordinal(
+        self,
+        index_one_based: int,
+        role: str | None = None,
+        now: float | None = None,
+    ) -> UIElement | None:
+        """Resolve ordinal screen references such as 'the second result' (index=2)."""
+        if index_one_based < 1:
+            return None
+        candidates = self.get_valid_elements(now=now)
+        if role:
+            role_l = role.lower()
+            if role_l == "result":
+                filtered = [
+                    e for e in candidates if e.role.lower() in {"result", "link", "hyperlink", "listitem"}
+                ]
+            else:
+                filtered = [e for e in candidates if e.role.lower() == role_l]
+        else:
+            filtered = candidates
+        # Visual reading order: top-to-bottom, then left-to-right.
+        ordered = sorted(filtered, key=lambda e: (e.bounds[1], e.bounds[0]))
+        if index_one_based <= len(ordered):
+            return ordered[index_one_based - 1]
+        return None
 
     def are_coordinates_fresh(self, element: UIElement, now: float | None = None) -> bool:
+        """Return True only if element coordinates have not expired or been invalidated."""
         ref = time.perf_counter() if now is None else now
+        with self._lock:
+            if self._coords_invalidated or element.observed_at < self._coord_invalidated_at:
+                return False
         return (ref - element.observed_at) <= self.coord_ttl_s
 
-    def invalidate_coordinates(self) -> None:
-        """Force coordinate expiry (e.g., after scroll or window move)."""
+    def are_state_coordinates_fresh(self, now: float | None = None) -> bool:
+        """Return True only if the current environment snapshot's raw coordinates are still fresh."""
+        ref = time.perf_counter() if now is None else now
         with self._lock:
+            if self._coords_invalidated or self._state.timestamp < self._coord_invalidated_at:
+                return False
+            age = max(0.0, ref - self._state.timestamp)
+        return age <= self.coord_ttl_s
+
+    def invalidate_coordinates(self, clear_elements: bool = False) -> None:
+        """Mark all cached screen coordinates stale and bump state_version.
+
+        By default preserves semantic element structure while forbidding raw
+        coordinate reuse until re-observed; pass clear_elements=True on hard screen wipe.
+        """
+        with self._lock:
+            self._coord_invalidated_at = time.perf_counter()
+            self._coords_invalidated = True
             self._invalidated_element_count += len(self._state.elements)
-            self._state.elements.clear()
+            if clear_elements:
+                self._state.elements.clear()
+                self._children_index.clear()
             self._state.state_version += 1
 
     def record_interaction(
@@ -150,6 +241,25 @@ class SemanticEnvironmentMemory:
 
     def recent_interactions(self, limit: int = 10) -> list[dict[str, Any]]:
         return self.repository.get_recent_actions(limit=limit)
+
+    def memory_summary(self) -> dict[str, Any]:
+        """Inspect separation between temporary live state and persistent memory."""
+        with self._lock:
+            return {
+                "temporary": {
+                    "state_version": self._state.state_version,
+                    "application": self._state.application,
+                    "active_window": self._state.active_window,
+                    "element_count": len(self._state.elements),
+                    "relationship_parents": len(self._children_index),
+                    "state_age_s": round(self._state.age(), 4),
+                    "invalidated_elements_total": self._invalidated_element_count,
+                },
+                "persistent": {
+                    "known_applications": dict(self._app_capabilities),
+                    "recent_interactions_count": len(self.repository.get_recent_actions(limit=50)),
+                },
+            }
 
     @property
     def invalidated_count(self) -> int:

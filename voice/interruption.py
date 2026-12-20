@@ -44,10 +44,14 @@ class InterruptionDetector:
             return InterruptionSignal("none", "empty_transcript", False)
 
         # Pure cancellation commands (high priority even if partial).
-        if lower in {"cancel", "stop", "abort", "never mind", "nevermind"} or (
-            lower.startswith(("cancel ", "stop ", "don't do that", "dont do that", "forget that"))
-            and "instead" not in lower
-        ):
+        # If the user follows "don't do that." / "forget that." with a replacement sentence,
+        # classify as "replace" instead of dropping the new instruction.
+        pure_cancel_exact = {"cancel", "stop", "abort", "never mind", "nevermind", "don't do that", "dont do that", "forget that", "cancel that"}
+        stripped_punct = lower.rstrip(".!")
+        if stripped_punct in pure_cancel_exact:
+            return InterruptionSignal("cancel", "explicit_cancel_phrase", True)
+
+        if lower.startswith(("cancel ", "stop ")) and "instead" not in lower and "." not in lower:
             return InterruptionSignal("cancel", "explicit_cancel_phrase", True)
 
         # Replacement / correction while another instruction is active.

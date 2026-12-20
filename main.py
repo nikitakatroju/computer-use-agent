@@ -1,4 +1,4 @@
-"""CLI entrypoint for running Phase 1 capture, end-to-end demo, or benchmarks."""
+"""CLI entrypoint for Computer-Use AI Agent: UI console, interactive CLI, capture, demo, benchmarks."""
 
 from __future__ import annotations
 
@@ -6,33 +6,22 @@ import argparse
 import json
 import time
 
+from agent.orchestrator import ComputerUseAgent
 from capture.screen import ScreenCapture
 from config.settings import load_settings
-from execution.command_parser import StreamingCommandParser
-from execution.controller import SingleActionExecutor
-from execution.recovery import ClosedLoopVerifier
-from execution.safety_manager import ActionSafetyManager
-from execution.validator import CommandValidator
-from intelligence.confidence import ConfidenceManager
-from intelligence.context_manager import ContextConsistencyManager
-from intelligence.instruction_manager import InstructionManager, InstructionStatus
-from intelligence.intent import IntentExtractor
-from intelligence.predictor import PredictivePreparer
-from intelligence.semantic_memory import SemanticEnvironmentMemory
-from monitoring.benchmark import format_benchmark_table, run_frame_buffering_benchmark
+from monitoring.benchmark import (
+    format_benchmark_table,
+    run_full_benchmark_suite,
+)
 from monitoring.logger import setup_logging
 from monitoring.metrics import MetricsCollector
 from perception.event_detector import EventDetector
 from perception.frame_selector import SmartFrameSelector
-from perception.ui_detector import UnifiedUIDetector
 from perception.vision import UIElement
-from reasoning.planner import HybridReasoningEngine
 from scheduler.event_policy import EventPolicy
 from scheduler.event_queue import BoundedEventQueue
 from scheduler.event_scheduler import AdaptiveEventScheduler
-from storage.database import SQLiteDatabase
-from storage.memory_repository import MemoryRepository
-from voice.speech_recognition import MockStreamingASR
+from ui.web_console import AgentWebConsole
 
 
 def run_phase1_capture(duration_s: float, backend: str, target_fps: float, perception_fps: float) -> None:
@@ -54,6 +43,7 @@ def run_phase1_capture(duration_s: float, backend: str, target_fps: float, perce
             capacity=settings.scheduler.event_queue_capacity,
             policy=EventPolicy(
                 aging_boost_per_second=settings.scheduler.aging_boost_per_second,
+                deadline_urgency_window_s=settings.scheduler.deadline_urgency_window_s,
                 coalesce_window_s=settings.scheduler.coalesce_window_s,
             ),
         ),
@@ -81,106 +71,129 @@ def run_phase1_capture(duration_s: float, backend: str, target_fps: float, perce
     finally:
         capture.stop()
 
-    snap = metrics.snapshot()
     report = {
         "backend": capture.backend.name,
         "capture_fps_measured": round(capture.measured_fps, 2),
         "scheduler": scheduler.stats(),
-        "metrics": snap,
+        "metrics": metrics.snapshot(),
     }
     logger.info("Phase 1 capture summary:\n%s", json.dumps(report, indent=2))
 
 
 def run_end_to_end_demo() -> None:
-    """Demonstrate all 13 subsystems cooperating safely in offline dry-run mode."""
+    """Demonstrate all 13 subsystems cooperating via ComputerUseAgent in offline dry-run mode."""
     logger = setup_logging("INFO")
-    db = SQLiteDatabase(":memory:")
-    memory = SemanticEnvironmentMemory(repository=MemoryRepository(db))
-    detector = UnifiedUIDetector()
-    asr = MockStreamingASR()
-    inst_mgr = InstructionManager()
-    intent_ext = IntentExtractor()
-    ctx_mgr = ContextConsistencyManager(memory)
-    conf_mgr = ConfidenceManager()
-    preparer = PredictivePreparer()
-    engine = HybridReasoningEngine()
-    parser = StreamingCommandParser()
-    validator = CommandValidator(inst_mgr, memory)
-    safety = ActionSafetyManager(require_confirmation_high_risk=True)
-    executor = SingleActionExecutor(validator, safety, memory, dry_run=True)
-    verifier = ClosedLoopVerifier()
+    agent = ComputerUseAgent(capture_backend="synthetic", db_path=":memory:", dry_run=True)
 
-    # Seed initial synthetic screen state with Chrome + Search button.
-    capture = ScreenCapture(target_fps=30.0, backend="synthetic")
-    frame = capture.capture_once()
-    frame.active_window = "Google Chrome - New Tab"
+    # Seed realistic screen context with Chrome + search box + results.
+    frame = agent.screen_capture.capture_once()
+    frame.active_window = "Google Chrome - Search Results"
     frame.metadata["elements"] = [
-        UIElement("btn_1", "button", "Search", (400, 200, 520, 240), "dom", 0.99),
-        UIElement("txt_1", "textbox", "Search", (120, 200, 390, 240), "dom", 0.99, focused=True),
+        UIElement("txt_search", "textbox", "Search", (120, 80, 520, 120), "dom", 0.99, focused=True),
+        UIElement("res_1", "link", "ML Internship Guide", (120, 180, 620, 210), "dom", 0.98),
+        UIElement("res_2", "link", "Summer Machine Learning Internships 2026", (120, 240, 640, 270), "dom", 0.98),
+        UIElement("btn_dl", "button", "Download PDF", (700, 180, 820, 220), "dom", 0.97),
     ]
-    perception = detector.inspect(frame, state_version=1)
-    memory.update(perception)
+    agent.memory.update(agent.ui_detector.inspect(frame, state_version=1))
 
-    # 1. Partial speech -> prediction prepared (NOT executed).
-    seg_partial = asr.emit_transcript("Open Chrome and search for Python", is_final=False)
-    rec1, sig1 = inst_mgr.ingest_transcript(seg_partial)
-    logger.info("Speech [partial] %s (%s, v%d)", rec1.text, sig1, rec1.version)
-    preparer.predict(rec1.instruction_id, rec1.version, [{"action": "open_app"}])
-    preparer.mark_prepared(rec1.instruction_id)
+    def _sim_state_advance(next_window: str):
+        def _observe():
+            f = agent.screen_capture.capture_once()
+            f.active_window = next_window
+            return agent.memory.update(agent.ui_detector.inspect(f, state_version=agent.memory.get_state().state_version))
+        return _observe
 
-    # 2. User interrupts & replaces instruction -> v1 superseded!
-    seg_replace = asr.emit_transcript("Actually, open YouTube instead.", is_final=True, instruction_id=asr.next_instruction_id())
-    rec2, sig2 = inst_mgr.ingest_transcript(seg_replace)
-    rec1_after = inst_mgr.get(rec1.instruction_id)
-    logger.info(
-        "Speech [replace] %s (%s, v%d) | previous status=%s",
-        rec2.text,
-        sig2,
-        rec2.version,
-        rec1_after.status.value if rec1_after else "none",
+    # 1. Partial speech -> predictive preparation ONLY (must NOT execute).
+    r1 = agent.submit_transcript("Open Chrome and search for Python", is_final=False)
+    logger.info("1) Partial speech -> status=%s", r1["status"])
+
+    # 2. Mid-sentence interruption & replacement -> v1 superseded!
+    r2 = agent.submit_transcript(
+        "Actually, open the second result instead.",
+        is_final=True,
+        instruction_id=agent.asr.next_instruction_id(),  # type: ignore[attr-defined]
+        post_action_observer=_sim_state_advance("Summer ML Internships - Google Chrome"),
     )
-    preparer.discard(rec1.instruction_id)
+    logger.info("2) Interruption replace -> status=%s path=%s", r2["status"], r2.get("path_used"))
 
-    # 3. Intent -> Context -> Confidence -> Hybrid Reasoning -> Parser -> Safety -> Executor -> Verify.
-    intent = intent_ext.extract(rec2.text)
-    bound = ctx_mgr.bind(rec2.instruction_id, intent, speech_timestamp=seg_replace.timestamp)
-    assessment = conf_mgr.assess(bound, requires_target=bool(intent.target_hint))
-    inst_mgr.transition(rec2.instruction_id, InstructionStatus.AUTHORIZED)
-    plan = engine.plan(rec2.instruction_id, rec2.version, intent, bound)
-    commands = parser.parse_payload(plan.raw_json_commands)
-    before = memory.get_state()
-    result = executor.execute(commands[0], authorized=True)
-    # Simulate page navigation for verification.
-    frame2 = capture.capture_once()
-    frame2.active_window = "YouTube - Google Chrome"
-    memory.update(detector.inspect(frame2, state_version=2))
-    verification = verifier.verify(commands[0], result, before, memory.get_state())
-    logger.info(
-        "Path=%s | Confidence=%s | Exec=%s (%s) | Verified=%s (%s)",
-        plan.path_used,
-        assessment.decision.value,
-        result.status,
-        result.reason,
-        verification.verified,
-        verification.reason,
+    # 3. Create folder -> deterministic fast path.
+    r3 = agent.submit_transcript(
+        "Create a folder named Research",
+        is_final=True,
+        post_action_observer=_sim_state_advance("File Explorer - Research"),
     )
+    logger.info("3) Create folder -> status=%s path=%s", r3["status"], r3.get("path_used"))
 
-    # 4. High-risk command triggers safety confirmation gate.
-    seg_del = asr.emit_transcript("Delete important_report.pdf", is_final=True)
-    rec3, _ = inst_mgr.ingest_transcript(seg_del)
-    inst_mgr.transition(rec3.instruction_id, InstructionStatus.AUTHORIZED)
-    del_intent = intent_ext.extract(rec3.text)
-    del_bound = ctx_mgr.bind(rec3.instruction_id, del_intent)
-    del_plan = engine.plan(rec3.instruction_id, rec3.version, del_intent, del_bound)
-    del_cmd = parser.parse_payload(del_plan.raw_json_commands)[0]
-    del_res = executor.execute(del_cmd, authorized=True)
-    logger.info("Safety gate check [delete_file]: status=%s reason=%s", del_res.status, del_res.reason)
-    db.close()
+    # 4. High-risk command -> safety confirmation gate blocks execution until explicitly approved.
+    r4 = agent.submit_transcript("Delete important_report.pdf", is_final=True)
+    logger.info("4) Delete file safety gate -> status=%s pending=%d", r4["status"], len(agent.safety_manager.list_pending_confirmations()))
+
+    # 5. Reject the destructive command via interactive safety queue.
+    pending = agent.safety_manager.list_pending_confirmations()
+    if pending:
+        rej = agent.reject_confirmation(pending[0].command.command_id)
+        logger.info("5) User rejected destructive action -> %s", rej)
+
+    snap = agent.get_state_snapshot()
+    logger.info("Demo metrics summary: %s", json.dumps(snap["metrics"], indent=2))
+    agent.close()
+
+
+def run_interactive_cli(backend: str, dry_run: bool) -> None:
+    """Practical terminal control interface for starting, speaking, interrupting, and confirming."""
+    agent = ComputerUseAgent(capture_backend=backend, dry_run=dry_run)
+    print("Computer-Use AI Agent Interactive CLI")
+    print("Commands: start | stop | mic on|off | say <text> | partial <text> | interrupt | approve <id> | reject <id> | status | quit")
+    try:
+        while True:
+            raw = input("agent> ").strip()
+            if not raw:
+                continue
+            if raw in {"quit", "exit"}:
+                break
+            if raw == "start":
+                agent.start()
+                print("Agent started.")
+            elif raw == "stop":
+                agent.stop()
+                print("Agent stopped.")
+            elif raw.startswith("mic "):
+                enable = raw.split(" ", 1)[1].strip().lower() in {"on", "true", "1"}
+                print(json.dumps(agent.toggle_microphone(enable), indent=2))
+            elif raw.startswith("partial "):
+                print(json.dumps(agent.submit_transcript(raw[8:], is_final=False), indent=2))
+            elif raw.startswith("say "):
+                print(json.dumps(agent.submit_transcript(raw[4:], is_final=True), indent=2))
+            elif raw == "interrupt":
+                print(json.dumps(agent.interrupt(), indent=2))
+            elif raw.startswith("approve "):
+                print(json.dumps(agent.approve_confirmation(raw.split(" ", 1)[1].strip()), indent=2))
+            elif raw.startswith("reject "):
+                print(json.dumps(agent.reject_confirmation(raw.split(" ", 1)[1].strip()), indent=2))
+            elif raw == "status":
+                print(json.dumps(agent.get_state_snapshot(), indent=2))
+            else:
+                print(json.dumps(agent.submit_transcript(raw, is_final=True), indent=2))
+    except (EOFError, KeyboardInterrupt):
+        pass
+    finally:
+        agent.close()
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Real-Time Voice-Driven Computer-Use AI Agent")
     sub = ap.add_subparsers(dest="command", required=True)
+
+    ui_p = sub.add_parser("ui", help="Launch local web control console")
+    ui_p.add_argument("--host", default="127.0.0.1")
+    ui_p.add_argument("--port", type=int, default=8765)
+    ui_p.add_argument("--backend", default="auto", choices=["auto", "mss", "win32", "synthetic"])
+    ui_p.add_argument("--live-exec", action="store_true", help="Disable dry-run mode (use with caution)")
+    ui_p.add_argument("--allow-remote", action="store_true", help="Permit binding to non-loopback host (token auth still enforced)")
+
+    cli_p = sub.add_parser("interactive", help="Launch interactive terminal control CLI")
+    cli_p.add_argument("--backend", default="auto", choices=["auto", "mss", "win32", "synthetic"])
+    cli_p.add_argument("--live-exec", action="store_true")
 
     cap = sub.add_parser("capture", help="Run Phase 1 real-time screen capture loop")
     cap.add_argument("--duration", type=float, default=3.0)
@@ -190,25 +203,42 @@ def main() -> None:
 
     sub.add_parser("demo", help="Run offline end-to-end 13-subsystem walkthrough")
 
-    bench = sub.add_parser("benchmark", help="Run FIFO vs Latest-Frame vs Hybrid benchmark")
-    bench.add_argument("--frames", type=int, default=120)
+    bench = sub.add_parser("benchmark", help="Run full comparative benchmark suite")
+    bench.add_argument("--frames", type=int, default=180)
     bench.add_argument("--capture-fps", type=float, default=30.0)
     bench.add_argument("--perception-fps", type=float, default=2.0)
+    bench.add_argument("--realtime", action="store_true", help="Include real wall-clock threaded benchmark")
     bench.add_argument("--save-json", default="benchmark_results/latest.json")
 
     args = ap.parse_args()
-    if args.command == "capture":
+    if args.command == "ui":
+        agent = ComputerUseAgent(capture_backend=args.backend, dry_run=not args.live_exec)
+        console = AgentWebConsole(agent, host=args.host, port=args.port, allow_remote=args.allow_remote)
+        try:
+            console.serve_forever()
+        finally:
+            agent.close()
+    elif args.command == "interactive":
+        run_interactive_cli(args.backend, dry_run=not args.live_exec)
+    elif args.command == "capture":
         run_phase1_capture(args.duration, args.backend, args.target_fps, args.perception_fps)
     elif args.command == "demo":
         run_end_to_end_demo()
     elif args.command == "benchmark":
-        report = run_frame_buffering_benchmark(
+        report = run_full_benchmark_suite(
             total_frames=args.frames,
             capture_fps=args.capture_fps,
             perception_fps=args.perception_fps,
+            include_realtime_threaded=args.realtime,
             save_json=args.save_json,
         )
-        print(format_benchmark_table(report))
+        print("## Discrete-Event Async Benchmark")
+        print(format_benchmark_table(report["frame_buffering"]))
+        if "realtime_threaded" in report:
+            print("\n## Real Wall-Clock Threaded Benchmark")
+            print(format_benchmark_table(report["realtime_threaded"]))
+        print("\n## Behavioral & End-to-End Metrics (Offline Mock)")
+        print(json.dumps(report["behavioral"], indent=2))
 
 
 if __name__ == "__main__":

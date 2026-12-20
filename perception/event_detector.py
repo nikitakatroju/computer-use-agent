@@ -212,4 +212,11 @@ class EventDetector:
                     )
                 )
 
-        return events
+        # Deduplicate same EventType emitted by multiple signals on the same frame
+        # (e.g., hint + popup_active + window title all signaling ERROR_DIALOG).
+        deduped: dict[EventType, DetectedEvent] = {}
+        for ev in events:
+            prev = deduped.get(ev.event_type)
+            if prev is None or (ev.priority, ev.confidence) > (prev.priority, prev.confidence):
+                deduped[ev.event_type] = ev
+        return list(deduped.values())

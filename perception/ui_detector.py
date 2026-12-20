@@ -69,7 +69,7 @@ class UnifiedUIDetector:
 
         # 3. OCR fallback only when structured sources yield nothing.
         if use_ocr_fallback and not elements and frame is not None and self.ocr.available:
-            ocr_elements = self.ocr.extract(frame.image)
+            ocr_elements = self.ocr.extract(frame.image, width=frame.width, height=frame.height)
             if ocr_elements:
                 elements.extend(ocr_elements)
                 sources.append("ocr")

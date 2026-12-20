@@ -11,8 +11,9 @@ from execution.command_schema import CommandSchemaError, StructuredCommand
 class StreamingCommandParser:
     """Accumulates streamed model chunks and extracts only complete validated commands."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_buffer_chars: int = 524_288) -> None:
         self._buffer = ""
+        self.max_buffer_chars = max_buffer_chars
         self.rejected_count = 0
         self.accepted_count = 0
 
@@ -22,6 +23,10 @@ class StreamingCommandParser:
     def feed(self, chunk: str) -> list[StructuredCommand]:
         """Append a streamed text chunk and return any complete, valid commands found."""
         self._buffer += chunk
+        if len(self._buffer) > self.max_buffer_chars:
+            # Cap buffer against runaway non-JSON stream output.
+            self._buffer = self._buffer[-self.max_buffer_chars :]
+            self.rejected_count += 1
         commands: list[StructuredCommand] = []
         decoder = json.JSONDecoder()
 
@@ -36,8 +41,15 @@ class StreamingCommandParser:
                 continue
             try:
                 obj, end_idx = decoder.raw_decode(self._buffer, idx)
-            except json.JSONDecodeError:
-                # Incomplete JSON object/array; keep buffering from idx.
+            except json.JSONDecodeError as exc:
+                # If failure occurred before end of buffer (malformed closed fragment like {bad}),
+                # skip past this opening brace so subsequent valid JSON objects aren't starved.
+                if exc.pos < length - 1 and self._buffer[idx + 1 :].find("}") != -1:
+                    self.rejected_count += 1
+                    idx += 1
+                    consumed_up_to = idx
+                    continue
+                # Truly incomplete streamed JSON object/array; keep buffering from idx.
                 break
 
             consumed_up_to = end_idx

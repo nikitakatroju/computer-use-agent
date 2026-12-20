@@ -60,49 +60,72 @@ def compare_thumbnails(
     height: int,
     noise_floor: int = 8,
 ) -> tuple[float, float, float, float, int]:
-    """Return (mad_norm, mse_norm, ssim_proxy, changed_ratio, dhash_dist)."""
+    """Return (mad_norm, mse_norm, ssim_proxy, changed_ratio, dhash_dist).
+
+    Uses vectorized NumPy when available, with exact stdlib fallback.
+    """
     n = min(len(prev), len(curr))
     if n == 0:
         return 0.0, 0.0, 1.0, 0.0, 0
 
-    abs_sum = 0
-    sq_sum = 0
-    changed_pixels = 0
-    sum_x = 0
-    sum_y = 0
-    sum_x2 = 0
-    sum_y2 = 0
-    sum_xy = 0
+    try:
+        import numpy as np  # type: ignore[import-not-found]
 
-    for i in range(n):
-        x = prev[i]
-        y = curr[i]
-        d = abs(x - y)
-        abs_sum += d
-        sq_sum += d * d
-        if d > noise_floor:
-            changed_pixels += 1
-        sum_x += x
-        sum_y += y
-        sum_x2 += x * x
-        sum_y2 += y * y
-        sum_xy += x * y
+        x = np.frombuffer(prev, dtype=np.uint8, count=n).astype(np.float64)
+        y = np.frombuffer(curr, dtype=np.uint8, count=n).astype(np.float64)
+        diff = np.abs(x - y)
+        mad_norm = float(diff.mean() / 255.0)
+        mse_norm = float(np.mean(diff * diff) / (255.0 * 255.0))
+        changed_ratio = float(np.mean(diff > noise_floor))
 
-    mad_norm = (abs_sum / n) / 255.0
-    mse_norm = (sq_sum / n) / (255.0 * 255.0)
-    changed_ratio = changed_pixels / n
+        c1 = (0.01 * 255.0) ** 2
+        c2 = (0.03 * 255.0) ** 2
+        mx = float(x.mean())
+        my = float(y.mean())
+        vx = max(0.0, float(np.mean((x - mx) ** 2)))
+        vy = max(0.0, float(np.mean((y - my) ** 2)))
+        cov = float(np.mean((x - mx) * (y - my)))
+        denom = (mx * mx + my * my + c1) * (vx + vy + c2)
+        ssim = ((2.0 * mx * my + c1) * (2.0 * cov + c2)) / denom if denom > 0 else 1.0
+        ssim = max(-1.0, min(1.0, ssim))
+    except Exception:
+        abs_sum = 0
+        sq_sum = 0
+        changed_pixels = 0
+        sum_x = 0
+        sum_y = 0
+        sum_x2 = 0
+        sum_y2 = 0
+        sum_xy = 0
 
-    # Global SSIM over thumbnail intensities (constants for L=255).
-    c1 = (0.01 * 255) ** 2
-    c2 = (0.03 * 255) ** 2
-    mx = sum_x / n
-    my = sum_y / n
-    vx = max(0.0, (sum_x2 / n) - mx * mx)
-    vy = max(0.0, (sum_y2 / n) - my * my)
-    cov = (sum_xy / n) - mx * my
-    denom = (mx * mx + my * my + c1) * (vx + vy + c2)
-    ssim = ((2 * mx * my + c1) * (2 * cov + c2)) / denom if denom > 0 else 1.0
-    ssim = max(-1.0, min(1.0, ssim))
+        for i in range(n):
+            xi = prev[i]
+            yi = curr[i]
+            d = abs(xi - yi)
+            abs_sum += d
+            sq_sum += d * d
+            if d > noise_floor:
+                changed_pixels += 1
+            sum_x += xi
+            sum_y += yi
+            sum_x2 += xi * xi
+            sum_y2 += yi * yi
+            sum_xy += xi * yi
+
+        mad_norm = (abs_sum / n) / 255.0
+        mse_norm = (sq_sum / n) / (255.0 * 255.0)
+        changed_ratio = changed_pixels / n
+
+        c1 = (0.01 * 255) ** 2
+        c2 = (0.03 * 255) ** 2
+        mx = sum_x / n
+        my = sum_y / n
+        vx = max(0.0, (sum_x2 / n) - mx * mx)
+        vy = max(0.0, (sum_y2 / n) - my * my)
+        cov = (sum_xy / n) - mx * my
+        denom = (mx * mx + my * my + c1) * (vx + vy + c2)
+        ssim = ((2 * mx * my + c1) * (2 * cov + c2)) / denom if denom > 0 else 1.0
+        ssim = max(-1.0, min(1.0, ssim))
 
     dhash_dist = hamming_distance(
         compute_dhash(prev, width, height),

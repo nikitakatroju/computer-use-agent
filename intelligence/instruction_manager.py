@@ -1,4 +1,4 @@
-"""Instruction versioning, lifecycle state machine, and safe cancellation."""
+"""Instruction versioning, lifecycle state machine, interruption & irreversible-action guard."""
 
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ class InstructionStatus(str, Enum):
 
 @dataclass
 class InstructionRecord:
-    """Versioned user instruction with explicit lifecycle & cancellation flag."""
+    """Versioned user instruction with explicit lifecycle & cancellation state."""
 
     instruction_id: str
     version: int
@@ -38,6 +38,7 @@ class InstructionRecord:
     cancelled: bool = False
     is_final: bool = False
     cancel_reason: str = ""
+    irreversible_in_flight: bool = False
     metadata: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -50,7 +51,11 @@ class InstructionRecord:
 
 
 class InstructionManager:
-    """Manages instruction versions and guarantees superseded plans cannot execute."""
+    """Manages instruction versions and prevents obsolete pending plans from executing.
+
+    Irreversible actions that have already started executing are tracked explicitly
+    and never misrepresented as automatically undone when an interruption arrives.
+    """
 
     def __init__(self, interruption_detector: InterruptionDetector | None = None) -> None:
         self._lock = threading.Lock()
@@ -59,11 +64,56 @@ class InstructionManager:
         self._records: dict[str, InstructionRecord] = {}
         self._current_version = 0
         self._current_id: str | None = None
+        self._in_flight_irreversible: dict[str, str] = {}  # instruction_id -> command_id
         self.cancelled_count = 0
         self.superseded_count = 0
+        self.deferred_irreversible_cancellations = 0
+        self.last_interruption_latency_s: float = 0.0
+
+    def mark_irreversible_started(self, instruction_id: str, command_id: str) -> None:
+        with self._lock:
+            self._in_flight_irreversible[instruction_id] = command_id
+            rec = self._records.get(instruction_id)
+            if rec is not None:
+                rec.irreversible_in_flight = True
+
+    def mark_irreversible_finished(self, instruction_id: str) -> None:
+        with self._lock:
+            self._in_flight_irreversible.pop(instruction_id, None)
+            rec = self._records.get(instruction_id)
+            if rec is not None:
+                rec.irreversible_in_flight = False
+
+    def has_in_flight_irreversible(self, instruction_id: str) -> bool:
+        with self._lock:
+            return instruction_id in self._in_flight_irreversible
+
+    def cancel_current(self, reason: str = "manual_interrupt") -> tuple[bool, str]:
+        """Cancel the current pending instruction. Refuses silent undo of irreversible in-flight work."""
+        t0 = time.perf_counter()
+        with self._lock:
+            if not self._current_id:
+                return False, "no_active_instruction"
+            current = self._records.get(self._current_id)
+            if current is None:
+                return False, "no_active_instruction"
+            if current.instruction_id in self._in_flight_irreversible:
+                # Cancel any *future* pending steps, but honestly report the in-flight side effect.
+                current.cancelled = True
+                current.cancel_reason = f"{reason}:in_flight_irreversible_cannot_auto_undo"
+                self.deferred_irreversible_cancellations += 1
+                self.last_interruption_latency_s = time.perf_counter() - t0
+                return False, "irreversible_action_in_flight"
+            current.status = InstructionStatus.CANCELLED
+            current.cancelled = True
+            current.cancel_reason = reason
+            self.cancelled_count += 1
+            self.last_interruption_latency_s = time.perf_counter() - t0
+            return True, "cancelled"
 
     def ingest_transcript(self, segment: TranscriptSegment) -> tuple[InstructionRecord, str]:
         """Process a partial or final transcript segment. Returns (record, signal_kind)."""
+        t0 = time.perf_counter()
         with self._lock:
             current = self._records.get(self._current_id) if self._current_id else None
             has_active = current is not None and current.status not in {
@@ -78,10 +128,15 @@ class InstructionManager:
             # Pure cancellation.
             if signal.kind == "cancel":
                 if current is not None and has_active:
-                    current.status = InstructionStatus.CANCELLED
-                    current.cancelled = True
-                    current.cancel_reason = signal.reason
-                    self.cancelled_count += 1
+                    if current.instruction_id in self._in_flight_irreversible:
+                        current.cancelled = True
+                        current.cancel_reason = "cancel_requested_while_irreversible_in_flight"
+                        self.deferred_irreversible_cancellations += 1
+                    else:
+                        current.status = InstructionStatus.CANCELLED
+                        current.cancelled = True
+                        current.cancel_reason = signal.reason
+                        self.cancelled_count += 1
                 version = next(self._version_seq)
                 rec = InstructionRecord(
                     instruction_id=segment.instruction_id,
@@ -96,14 +151,21 @@ class InstructionManager:
                 self._records[rec.instruction_id] = rec
                 self._current_id = rec.instruction_id
                 self._current_version = version
+                self.last_interruption_latency_s = time.perf_counter() - t0
                 return rec, signal.kind
 
             # Replacement supersedes the previous instruction immediately.
             if signal.kind == "replace" and current is not None and has_active:
-                current.status = InstructionStatus.SUPERSEDED
-                current.cancelled = True
-                current.cancel_reason = f"superseded_by_{segment.instruction_id}"
-                self.superseded_count += 1
+                if current.instruction_id in self._in_flight_irreversible:
+                    current.cancelled = True
+                    current.cancel_reason = f"superseded_after_irreversible_start:{segment.instruction_id}"
+                    self.deferred_irreversible_cancellations += 1
+                else:
+                    current.status = InstructionStatus.SUPERSEDED
+                    current.cancelled = True
+                    current.cancel_reason = f"superseded_by_{segment.instruction_id}"
+                    self.superseded_count += 1
+                self.last_interruption_latency_s = time.perf_counter() - t0
 
             # Update existing partial if same instruction_id.
             if (
@@ -147,7 +209,7 @@ class InstructionManager:
             return True
 
     def is_version_current(self, instruction_id: str, version: int) -> bool:
-        """Safety check verifying a command still belongs to the active instruction."""
+        """Safety check verifying a command still belongs to the active non-cancelled instruction."""
         with self._lock:
             rec = self._records.get(instruction_id)
             if rec is None or rec.cancelled:

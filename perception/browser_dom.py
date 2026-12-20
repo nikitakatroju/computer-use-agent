@@ -58,7 +58,10 @@ class BrowserDOMExtractor:
           });
         }
         """
-        raw = self._page.evaluate(script, self.max_elements)
+        try:
+            raw = self._page.evaluate(script, self.max_elements)
+        except Exception:
+            return url, []
         elements = [
             UIElement(
                 element_id=item["id"],
